@@ -1,11 +1,14 @@
 # Shipped by the AI Software Factory. Protected content of the project: it changes
 # only through a change to the default branch that is itself verified and approved.
 #
-# Specification: github-and-ci.md, sections 4.2 and 4.3; ADR-0003; ADR-0004.
+# Specification: github-and-ci.md, sections 4.2 and 4.3; ADR-0003; ADR-0004; ADR-0009.
 #
 # The workflow definition and the approved acceptance tests come from the commit
 # of the default branch (github.sha); only the code under test comes from the
 # head of the pull request. No secret, no cache, no write right.
+#
+# For an owner branch (ADR-0009) no code of the pull request runs at all: its
+# commits are read, and judged by the gate script of the default branch.
 name: verify-trusted
 
 run-name: verify-trusted pr-${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }}
@@ -36,10 +39,16 @@ jobs:
       # 1. The name of the head branch, read only through the environment.
       # WORK is a folder outside both checkouts. It is set here, for the later
       # steps, because the context `runner` does not exist in the env of a job.
+      # The name only chooses the rule; it grants nothing (ADR-0009, decision point 1).
       - name: Check the name of the head branch
+        id: kind
         run: |
-          if ! printf '%s' "$HEAD_REF" | grep -Eqx 'factory/TASK-[0-9]{4}/RUN-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}'; then
-            echo "::error::the head branch is not a task branch of the factory"
+          if printf '%s' "$HEAD_REF" | grep -Eqx 'factory/TASK-[0-9]{4}/RUN-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}'; then
+            echo "kind=task" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$HEAD_REF" | grep -Eqx 'owner/[A-Za-z0-9][A-Za-z0-9._-]{0,99}'; then
+            echo "kind=owner" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::the head branch is neither a task branch of the factory nor an owner branch"
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/verify"
@@ -66,9 +75,20 @@ jobs:
         with:
           python-version: "3.12.16"
 
+      # For an owner branch: what the gate script needs, in the pinned version.
+      - name: Install PyYAML in the pinned version
+        id: pyyaml
+        if: steps.kind.outputs.kind == 'owner'
+        env:
+          PYYAML: "pyyaml==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc"
+        run: |
+          printf '%s\n' "$PYYAML" > "$WORK/requirements.txt"
+          python -m pip install --quiet --require-hashes --only-binary :all: --no-deps -r "$WORK/requirements.txt"
+
       # 3. The state of the approved acceptance tests, from the trusted checkout.
       - name: Compute the test state
         id: state
+        if: steps.kind.outputs.kind == 'task'
         run: python trusted/.factory/verify/make_result.py state --trusted trusted --work "$WORK"
 
       # 4. Before any code of the task branch runs.
@@ -90,6 +110,7 @@ jobs:
       # 5. The approved tests replace those of the task branch; then the code under test runs.
       - name: Copy the approved tests over the candidate and run them
         id: tests
+        if: steps.kind.outputs.kind == 'task'
         continue-on-error: true
         run: |
           python trusted/.factory/verify/make_result.py copy --trusted trusted --candidate candidate --work "$WORK"
@@ -109,9 +130,18 @@ jobs:
           TESTS_OUTCOME: ${{ steps.tests.outcome }}
         run: python trusted/.factory/verify/make_result.py result --work "$WORK" --output result.json
 
+      # 6, for an owner branch. No acceptance test runs: the commits are read, never run. The gate script of
+      # the default branch checks the signatures of the owner and what the change contains (ADR-0009, 2 to 4).
+      - name: Judge the owner change
+        id: owner
+        if: always() && steps.kind.outputs.kind == 'owner' && steps.pyyaml.outcome == 'success'
+        env:
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        run: python trusted/.factory/gate/approval_gate.py --owner-verify result.json --trusted trusted --candidate candidate
+
       - name: Upload result.json
         id: upload
-        if: always() && steps.result.outcome == 'success'
+        if: always() && (steps.result.outcome == 'success' || steps.owner.outcome == 'success')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result
@@ -127,7 +157,7 @@ jobs:
       - name: Fail unless the result is passed
         if: always()
         env:
-          RESULT: ${{ steps.result.outputs.result }}
+          RESULT: ${{ steps.result.outputs.result || steps.owner.outputs.result }}
         run: |
           echo "result: ${RESULT:-none}"
           test "$RESULT" = "passed"

@@ -1,0 +1,249 @@
+# Shipped by the AI Software Factory. Protected content of the project: it changes
+# only through a change to the default branch that is itself verified and approved.
+#
+# Specification: adapter contract, sections 4.1 and 4.2; model provider,
+# sections 2, 4, 5 and 7; github-and-ci.md, section 5; ADR-0002; ADR-0007.
+#
+# The job runs the coding agent on the base commit of one work order and hands
+# over what it wrote as a change package. It writes to no repository. Its token
+# can only read. The credential of the agent exists in one step only, the one
+# that runs the agent, and that step is not reached unless the access identifier
+# of the repository is the one of the work order. The agent has file tools only.
+name: factory-agent
+
+run-name: agent ${{ inputs.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: The run identifier the core assigned (RUN-…)
+        required: true
+        type: string
+      turns:
+        description: The turn limit of the work order
+        required: true
+        type: string
+      agent_minutes:
+        description: The time limit of the work order, in minutes
+        required: true
+        type: string
+      job_minutes:
+        description: agent_minutes plus the setup margin, computed by the core
+        required: true
+        type: string
+
+# Two runs with the same identifier never work at the same time.
+concurrency:
+  group: factory-agent-${{ inputs.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  agent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.job_minutes) }}
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+      TURNS: ${{ inputs.turns }}
+      AGENT_MINUTES: ${{ inputs.agent_minutes }}
+      JOB_MINUTES: ${{ inputs.job_minutes }}
+      RUN_ATTEMPT: ${{ github.run_attempt }}
+      PLATFORM_RUN: ${{ github.run_id }}
+      REPOSITORY: ${{ github.repository }}
+      DISPATCHED_REF: ${{ github.ref }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # The identifier of the access, a variable and not a secret (model provider, section 2).
+      CREDENTIAL_ID: ${{ vars.FACTORY_CREDENTIAL_ID }}
+    steps:
+      # 1. A re-run keeps its run number and raises the attempt. It is refused
+      # here, before any other step, and runs nothing.
+      # WORK is a folder outside every checkout. It is set here, for the later
+      # steps, because the context `runner` does not exist in the env of a job.
+      - name: Refuse every attempt but the first
+        run: |
+          if [ "$RUN_ATTEMPT" != "1" ]; then
+            echo "::error::attempt $RUN_ATTEMPT of this run is refused; a new execution needs a new run identifier from the core"
+            exit 1
+          fi
+          if [ "$DISPATCHED_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::the agent job runs from the default branch only"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/agent/report" "$RUNNER_TEMP/agent/package" "$RUNNER_TEMP/agent/bin"
+          echo "WORK=$RUNNER_TEMP/agent" >> "$GITHUB_ENV"
+
+      - name: Check out the default branch at the commit of this run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.16"
+
+      - name: Install PyYAML in the pinned version
+        env:
+          PYYAML: "pyyaml==6.0.3 --hash=sha256:ba1cc08a7ccde2d2ec775841541641e4548226580ab850948cbfda66a1befcdc"
+        run: |
+          printf '%s\n' "$PYYAML" > "$WORK/requirements.txt"
+          python -m pip install --quiet --require-hashes --only-binary :all: --no-deps -r "$WORK/requirements.txt"
+
+      # 2. The claim. The token of the job reads only; it is given to this step alone.
+      # Because the concurrency group serialises the runs of one identifier, no
+      # two of them look at the same time.
+      - name: Look for an earlier claim
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python trusted/.factory/agent/agent_job.py look
+
+      # This step succeeds in exactly one platform run per run identifier: the
+      # authoritative run. The adapter and every later run find it by its name.
+      - name: Claim the run
+        id: claim
+        if: steps.look.outputs.duplicate == 'false'
+        run: echo "this platform run is the authoritative run of $RUN_ID"
+
+      - name: Write the report of a duplicate
+        id: duplicate
+        if: steps.look.outputs.duplicate == 'true'
+        run: python trusted/.factory/agent/agent_job.py duplicate --out "$WORK/report"
+
+      # 3. The work order, from the records branch. The run is refused here
+      # unless the limits, the model name and the access identifier match, and
+      # unless the commit that added the work order is signed with the recording
+      # key of the list of signers of the default branch. The whole history is
+      # fetched, so that this commit can be found.
+      - name: Check out the records branch
+        if: steps.claim.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: factory-records
+          path: records
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read the work order
+        id: order
+        if: steps.claim.outcome == 'success'
+        run: python trusted/.factory/agent/agent_job.py order --records records --signers trusted/.factory/allowed_signers --work "$WORK"
+
+      - name: Check out the base commit of the work order
+        if: steps.order.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.order.outputs.base_commit }}
+          path: project
+          persist-credentials: false
+
+      # The agent works in `project` and gets no Git folder: what it writes
+      # cannot change a hook or the configuration that the package step uses.
+      - name: Take the Git folder out of the reach of the agent
+        if: steps.order.outcome == 'success'
+        run: mv project/.git "$WORK/project.git"
+
+      - name: Install Gitleaks in the pinned version
+        if: steps.order.outcome == 'success'
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -fsSL -o "$WORK/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $WORK/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$WORK/gitleaks.tar.gz" -C "$WORK/bin" gitleaks
+
+      - name: Set up Node
+        if: steps.order.outcome == 'success'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.23.5"
+
+      # The version of the agent and the checksum of every package it is made
+      # of are fixed by the lock file of the default branch.
+      - name: Install the agent in the pinned version
+        id: install
+        if: steps.order.outcome == 'success'
+        run: |
+          mkdir -p "$WORK/tools"
+          cp trusted/.factory/agent/package.json trusted/.factory/agent/package-lock.json "$WORK/tools/"
+          npm ci --prefix "$WORK/tools" --no-audit --no-fund
+          "$WORK/tools/node_modules/.bin/claude" --version > "$WORK/agent-version"
+          cat "$WORK/agent-version"
+
+      # 4. The only step that holds the credential of the agent. The instruction
+      # comes from a file on standard input; the model name and the turn limit
+      # are checked again before the command is built. The result is written to
+      # a file and never printed.
+      - name: Run the agent
+        id: agent
+        if: steps.install.outcome == 'success'
+        timeout-minutes: ${{ fromJSON(inputs.agent_minutes) }}
+        working-directory: project
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ steps.order.outputs.model }}
+          DISABLE_AUTOUPDATER: "1"
+        run: |
+          if ! printf '%s' "$MODEL" | grep -Eqx 'claude-[a-z0-9.-]{1,60}'; then
+            printf '%s' "the model name of the work order does not have the form the factory accepts" > "$WORK/start-failed.txt"
+            echo "::error::the model name of the work order is refused"
+            exit 1
+          fi
+          if ! printf '%s' "$TURNS" | grep -Eqx '[1-9][0-9]{0,3}'; then
+            printf '%s' "the turn limit is not a whole number" > "$WORK/start-failed.txt"
+            echo "::error::the turn limit is refused"
+            exit 1
+          fi
+          : > "$WORK/agent-began"
+          set +e
+          "$WORK/tools/node_modules/.bin/claude" -p --restricted --permission-prompts none \
+            --output-format json --model "$MODEL" --max-turns "$TURNS" \
+            --tools "Read,Edit,Write,Glob,Grep" --allowedTools "Read,Edit,Write,Glob,Grep" \
+            --strict-mcp-config < "$WORK/instruction.txt" > "$WORK/result.json" 2> "$WORK/agent-stderr.txt"
+          echo "$?" > "$WORK/agent-exit"
+          exit 0
+
+      # 5. Only the paths of the allowlist, as a patch against the base commit, scanned for secrets.
+      - name: Make the package
+        id: package
+        if: always() && steps.agent.outcome == 'success'
+        run: >
+          python trusted/.factory/agent/agent_job.py package --project project --git-dir "$WORK/project.git"
+          --work "$WORK" --gitleaks "$WORK/bin/gitleaks" --out "$WORK/package"
+
+      # 6. Also after a failure or a step timeout of the agent. Not when the
+      # whole job is ended by its timeout; the adapter covers that case.
+      - name: Write the report
+        id: report
+        if: always() && steps.claim.outcome == 'success'
+        env:
+          ORDER_OUTCOME: ${{ steps.order.outcome }}
+          AGENT_OUTCOME: ${{ steps.agent.outcome }}
+        run: python trusted/.factory/agent/agent_job.py report --work "$WORK" --out "$WORK/report"
+
+      # 7. Two artifacts.
+      - name: Upload the change package
+        if: always() && steps.package.outputs.made == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: change-package
+          path: |
+            ${{ runner.temp }}/agent/package/change.patch
+            ${{ runner.temp }}/agent/package/manifest.json
+          if-no-files-found: error
+
+      - name: Upload the report
+        if: always() && (steps.report.outcome == 'success' || steps.duplicate.outcome == 'success')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-report
+          path: ${{ runner.temp }}/agent/report/agent-report.json
+          if-no-files-found: error

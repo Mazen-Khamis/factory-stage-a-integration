@@ -2,13 +2,17 @@
 # only through a change to the default branch that is itself verified and approved.
 #
 # Specification: github-and-ci.md, section 6.2; record formats, "Rule for a merge";
-# ADR-0005.
+# ADR-0005; ADR-0009.
 #
 # The job passes only if a human approved exactly the head of the pull request
 # and the evidence for it holds. It reads the default branch and the records
 # branch, and it asks GitHub about the attestation and the runs of
 # verify-trusted. It runs no code of the task branch, and it never checks the
 # task branch out. No secret of the repository, no cache, no write right.
+#
+# For an owner branch (ADR-0009) it passes only if every commit carries a signature
+# of the owner that is valid now and verify-trusted attested the same for exactly
+# this base and head. The commits of an owner branch are fetched and read, never run.
 name: approval-gate
 
 run-name: approval-gate pr-${{ github.event.pull_request.number }} ${{ github.event.pull_request.head.sha }}
@@ -27,6 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PULL_REQUEST: ${{ github.event.pull_request.number }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -64,6 +69,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Only for an owner branch: its commits, as data. Nothing of this checkout is ever run.
+      - name: Check out the head of an owner branch
+        if: startsWith(github.event.pull_request.head.ref, 'owner/')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -81,4 +96,4 @@ jobs:
       - name: Apply the rule for a merge
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python trusted/.factory/gate/approval_gate.py --records records --trusted trusted --gh "$GATE/bin/gh"
+        run: python trusted/.factory/gate/approval_gate.py --records records --trusted trusted --candidate candidate --gh "$GATE/bin/gh"

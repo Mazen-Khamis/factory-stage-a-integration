@@ -43,6 +43,8 @@ be the one a human approved. A stolen recording key therefore passes nothing.
 from __future__ import annotations
 
 import argparse
+import calendar
+import io
 import json
 import os
 import re
@@ -50,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +63,15 @@ VERIFY_WORKFLOW = "verify-trusted.yml"
 VERIFY_WORKFLOW_PATH = f".github/workflows/{VERIFY_WORKFLOW}"
 GH_MINIMUM = (2, 102, 0)
 FRAME_PATH = ".factory/frame.yaml"
+SIGNERS_PATH = ".factory/allowed_signers"
+# ADR-0009: a branch of this name is judged as a change of the owner. The name grants nothing by itself.
+OWNER_BRANCH = re.compile(r"owner/[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+OWNER_RESULT = "factory/owner-result/1"
+# What an owner change may not touch: the workflows, and the folders of the files the factory ships (ADR-0008).
+OWNER_MAY_NOT_TOUCH = (".github/", ".factory/gate/", ".factory/verify/", ".factory/agent/")
+# How long the gate waits for the run of verify-trusted that started with the same event, in seconds.
+OWNER_WAIT = 360
+_ARTIFACT = re.compile(r"(requirements|tasks)/((?:REQ|TASK)-\d{4})\.yaml")
 EVIDENCE_FILES = ("bundle.jsonl", "evidence.yaml", "result.json", "trusted_root.jsonl")
 
 ROLE_HUMAN, ROLE_FACTORY = "human", "factory"
@@ -608,6 +620,392 @@ def _approval_problems(approval: Entry, by_id: dict[str, Entry], records_dir, he
     return problems, evidence.id
 
 
+# ------------------------------------------------- owner changes (ADR-0009)
+
+# The schemas of the artifacts an owner change may touch, as tools/make_schemas.py writes them to schemas/.
+# This module imports nothing of the factory, so it carries them; a test fails if they differ from schemas/.
+OWNER_SCHEMAS = {'frame': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
+           '$id': 'factory-frame-1.schema.json',
+           'title': 'factory/frame/1',
+           'type': 'object',
+           'properties': {'schema': {'const': 'factory/frame/1'},
+                          'project': {'type': 'string', 'pattern': '^[a-z0-9][a-z0-9-]*$'},
+                          'owner': {'type': 'string', 'pattern': '^[^@\\s]+@role-human$'},
+                          'approvers': {'type': 'array',
+                                        'items': {'type': 'string', 'pattern': '^[^@\\s]+@role-human$'},
+                                        'minItems': 1,
+                                        'uniqueItems': True},
+                          'confidentiality': {'enum': ['open', 'restricted', 'local only']},
+                          'agent': {'type': 'string', 'pattern': '^[a-z0-9][a-z0-9-]*$'}},
+           'required': ['schema', 'project', 'owner', 'approvers', 'confidentiality', 'agent'],
+           'additionalProperties': False},
+ 'requirement': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
+                 '$id': 'factory-requirement-1.schema.json',
+                 'title': 'factory/requirement/1',
+                 'type': 'object',
+                 'properties': {'schema': {'const': 'factory/requirement/1'},
+                                'id': {'type': 'string', 'pattern': '^REQ-\\d{4}$'},
+                                'statement': {'type': 'string', 'minLength': 1},
+                                'acceptance_criteria': {'type': 'array',
+                                                        'items': {'type': 'string', 'minLength': 1},
+                                                        'minItems': 1}},
+                 'required': ['schema', 'id', 'statement', 'acceptance_criteria'],
+                 'additionalProperties': False},
+ 'task': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
+          '$id': 'factory-task-1.schema.json',
+          'title': 'factory/task/1',
+          'type': 'object',
+          'properties': {'schema': {'const': 'factory/task/1'},
+                         'id': {'type': 'string', 'pattern': '^TASK-\\d{4}$'},
+                         'requirement': {'type': 'string', 'pattern': '^REQ-\\d{4}$'},
+                         'acceptance_tests': {'type': 'array',
+                                              'items': {'type': 'string',
+                                                        'pattern': '^(?!/)(?!.*(^|/)\\.\\.(/|$))[^\\s].*$'},
+                                              'minItems': 1,
+                                              'uniqueItems': True},
+                         'test_support': {'type': 'array',
+                                          'items': {'type': 'string',
+                                                    'pattern': '^(?!/)(?!.*(^|/)\\.\\.(/|$))[^\\s].*$'},
+                                          'uniqueItems': True},
+                         'allowed_paths': {'type': 'array',
+                                           'items': {'type': 'string',
+                                                     'pattern': '^(?!/)(?!.*(^|/)\\.\\.(/|$))[^\\s].*$'},
+                                           'minItems': 1,
+                                           'uniqueItems': True},
+                         'instruction': {'type': 'string', 'minLength': 1},
+                         'limits': {'type': 'object',
+                                    'properties': {'time_minutes': {'type': 'integer', 'minimum': 1},
+                                                   'turns': {'type': 'integer', 'minimum': 1},
+                                                   'runs': {'type': 'integer', 'minimum': 1}},
+                                    'required': ['time_minutes', 'turns', 'runs'],
+                                    'additionalProperties': False},
+                         'model': {'type': 'string', 'minLength': 1}},
+          'required': ['schema',
+                       'id',
+                       'requirement',
+                       'acceptance_tests',
+                       'test_support',
+                       'allowed_paths',
+                       'instruction',
+                       'limits',
+                       'model'],
+          'additionalProperties': False}}
+
+
+def form_problem(schema: dict[str, Any], value: Any, where: str = "") -> str | None:
+    """Why a value does not have the form a schema of OWNER_SCHEMAS asks for, or None.
+
+    Knows exactly the keywords those schemas use: type, const, enum, pattern,
+    minLength, minimum, properties, required, additionalProperties, items,
+    minItems, uniqueItems. A schema with another keyword is an error of the
+    factory, and is reported as one, never read as "anything goes".
+    """
+    known = {"$schema", "$id", "title", "type", "const", "enum", "pattern", "minLength", "minimum", "properties",
+             "required", "additionalProperties", "items", "minItems", "uniqueItems"}
+    name = where or "the document"
+    if set(schema) - known:
+        return f"{name}: the schema uses {sorted(set(schema) - known)}, which this check does not know"
+    if "const" in schema and (value != schema["const"] or type(value) is not type(schema["const"])):
+        return f"{name} must be {schema['const']!r}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{name} must be one of {schema['enum']}"
+    kind = schema.get("type")
+    fits = {"object": lambda v: isinstance(v, dict), "array": lambda v: isinstance(v, list),
+            "string": lambda v: isinstance(v, str), "integer": lambda v: type(v) is int, None: lambda v: True}
+    if kind not in fits:
+        return f"{name}: the schema uses the type {kind!r}, which this check does not know"
+    if not fits[kind](value):
+        return f"{name} must be of type {kind}"
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            return f"{name} must not be empty"
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            return f"{name} does not have the form {schema['pattern']}"
+    if type(value) is int and "minimum" in schema and value < schema["minimum"]:
+        return f"{name} must be at least {schema['minimum']}"
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            return f"{name} must have at least {schema['minItems']} entries"
+        if schema.get("uniqueItems") and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
+            return f"{name} names an entry twice"
+        for index, item in enumerate(value):
+            problem = form_problem(schema.get("items", {}), item, f"{name}[{index}]")
+            if problem:
+                return problem
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        for key in schema.get("required", []):
+            if key not in value:
+                return f"{name} has no field {key!r}"
+        for key, item in value.items():
+            if not isinstance(key, str) or key not in properties:
+                if schema.get("additionalProperties", True) is False:
+                    return f"{name} has the field {key!r}, which the format does not know"
+                continue
+            problem = form_problem(properties[key], item, f"{where}.{key}" if where else key)
+            if problem:
+                return problem
+    return None
+
+
+def signer_lines(text: bytes) -> list[tuple[str, dict[str, str], str, str]]:
+    """The lines of a list of signers: (principal, options, key type, key). The list must pass `parse_signers`."""
+    parse_signers(text)
+    lines = []
+    for line in text.decode("utf-8").splitlines():
+        tokens = line.split()
+        if not tokens or tokens[0].startswith("#"):
+            continue
+        at = next(i for i, t in enumerate(tokens) if i >= 1 and _KEY_TYPE.match(t))
+        options = dict(option.split("=", 1) for option in ",".join(tokens[1:at]).split(",") if option)
+        lines.append((tokens[0], {k: v.strip('"') for k, v in options.items()}, tokens[at], tokens[at + 1]))
+    return lines
+
+
+def _moment(stamp: str) -> int:
+    return calendar.timegm(time.strptime(stamp, "%Y%m%d%H%M%SZ"))
+
+
+def keys_valid_now(text: bytes, principal: str, now: int) -> list[tuple[str, str]]:
+    """(key type, key) of every key the list names for the principal and that is valid at the time `now`.
+
+    A key with `valid-before` counts only before that time, one with
+    `valid-after` only from that time on. The time of a commit plays no part.
+    """
+    valid = []
+    for name, options, key_type, key in signer_lines(text):
+        if name != principal:
+            continue
+        if "valid-before" in options and now >= _moment(options["valid-before"]):
+            continue
+        if "valid-after" in options and now < _moment(options["valid-after"]):
+            continue
+        valid.append((key_type, key))
+    return valid
+
+
+def _yaml_at(repo: Path, commit: str, path: str) -> Any:
+    try:
+        return yaml.safe_load(_show(repo, commit, path).decode("utf-8"))
+    except (yaml.YAMLError, UnicodeDecodeError):
+        raise RuleError(f"{path} at {commit} is not valid YAML") from None
+
+
+def check_owner_change(repo_dir: Path | str, base: str, head: str, now: int | None = None) -> list[str]:
+    """Why the commits from `base` to `head` are not an owner change that may be merged; empty if they are.
+
+    ADR-0009, decision points 2 and 3. `repo_dir` holds both commits; `base`
+    is the head of the default branch, which the caller takes from a trusted
+    source. Everything that is trusted is read at `base`: the frame, which
+    names the owner's principal, and the list of signers. Nothing of `head`
+    is run; its files are read as data.
+
+    Point 2: `head` descends from `base`; every commit in between has one
+    parent and a good signature of a key that the list of signers at `base`
+    names for the owner's principal and that is valid at the time `now` of
+    this check, whatever time the commit claims.
+
+    Point 3: the change touches neither `.github/` nor a folder of the files
+    the factory ships; it adds and changes regular files only; after it, the
+    frame fits its schema and names the same owner, the list of signers can
+    be read and holds a key of the owner that is valid now, and every
+    requirement and task it adds or changes fits its schema.
+    """
+    repo = _absolute(repo_dir)
+    now = int(time.time()) if now is None else now
+    for name, commit in (("base", base), ("head", head)):
+        if not _COMMIT.fullmatch(commit or "") or _git(repo, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
+            return [f"the {name} {commit!r} is not a commit of this repository"]
+    if base == head or _git(repo, "merge-base", "--is-ancestor", base, head).returncode != 0:
+        return [f"the head {head} does not lie on top of the head {base} of the default branch; "
+                "an owner branch must be up to date and hold at least one commit"]
+    try:
+        frame = _yaml_at(repo, base, FRAME_PATH)
+        owner = frame.get("owner") if isinstance(frame, dict) else None
+        if not isinstance(owner, str) or form_problem(OWNER_SCHEMAS["frame"]["properties"]["owner"], owner, "owner"):
+            return [f"{FRAME_PATH} of the default branch names no owner"]
+        signers = _show(repo, base, SIGNERS_PATH)
+        try:
+            valid = keys_valid_now(signers, owner, now)
+        except ValueError as exc:
+            return [f"the list of signers of the default branch: {exc}"]
+        if not valid:
+            return [f"the list of signers of the default branch holds no key of {owner} that is valid at the time of "
+                    f"this check ({now}); a retired key cannot authorise an owner change"]
+        problems = _signature_problems(repo, base, head, owner, valid)
+        problems += _content_problems(repo, base, head, owner, now)
+    except RuleError as exc:
+        return [str(exc)]
+    return problems
+
+
+def _signature_problems(repo: Path, base: str, head: str, owner: str, valid: list[tuple[str, str]]) -> list[str]:
+    listed = _git(repo, "rev-list", "--parents", f"{base}..{head}")
+    if listed.returncode != 0 or not listed.stdout.strip():
+        raise RuleError(f"the commits from {base} to {head} cannot be listed")
+    problems = []
+    with tempfile.TemporaryDirectory(prefix="factory-owner-") as tmp:
+        # Only the keys of the owner that are valid now, without their time limits: the signature of a commit
+        # is then judged at the time of this check, not at the time the commit claims (decision point 2).
+        file = Path(tmp) / "allowed_signers"
+        file.write_bytes("".join(f'{owner} namespaces="git" {key_type} {key}\n' for key_type, key in valid).encode("utf-8"))
+        for line in _text(listed.stdout).splitlines():
+            commit, *parents = line.split()
+            if len(parents) != 1:
+                problems.append(f"the commit {commit} has {len(parents)} parents; an owner branch holds no merge commit")
+                continue
+            verified = _git(repo, "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={file}",
+                            "-c", "gpg.minTrustLevel=fully", "verify-commit", commit)
+            output = _text(verified.stderr + b"\n" + verified.stdout)
+            match = _GOOD_SIGNATURE.search(output)
+            if verified.returncode != 0 or not match or match.group(1) != owner:
+                problems.append(f"the commit {commit} has no good signature of a key of {owner} that is valid now: "
+                                f"{output.splitlines()[0] if output else 'the commit is not signed'}")
+    return problems
+
+
+def _content_problems(repo: Path, base: str, head: str, owner: str, now: int) -> list[str]:
+    raw = _git(repo, "diff-tree", "--no-renames", "-r", "-z", base, head)
+    if raw.returncode != 0:
+        raise RuleError(f"the changes from {base} to {head} cannot be read: {_text(raw.stderr)}")
+    fields = raw.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    problems, changed = [], []
+    for meta, path in zip(fields[0::2], fields[1::2]):
+        _, new_mode, _, _, status = meta.lstrip(":").split(" ")
+        if any(path.startswith(prefix) for prefix in OWNER_MAY_NOT_TOUCH):
+            problems.append(f"the change touches {path}; an owner change may touch neither .github/ nor a file the factory ships")
+        elif status != "D":
+            if new_mode != _FILE_MODE:
+                problems.append(f"the change leaves {path} with mode {new_mode}; only regular files ({_FILE_MODE}) are allowed")
+            changed.append(path)
+    if not fields[0]:
+        problems.append("the change changes no file")
+
+    frame = _yaml_at(repo, head, FRAME_PATH) if _git(repo, "cat-file", "-e", f"{head}:{FRAME_PATH}").returncode == 0 else None
+    form = form_problem(OWNER_SCHEMAS["frame"], frame) if frame is not None else "it does not exist"
+    if form:
+        problems.append(f"after the change, {FRAME_PATH} does not fit its format: {form}")
+    elif frame["owner"] != owner:
+        problems.append(f"the change names {frame['owner']} as owner in the frame; the owner of the project is {owner}")
+    try:
+        if not keys_valid_now(_show(repo, head, SIGNERS_PATH), owner, now):
+            problems.append(f"after the change, the list of signers holds no valid key of {owner}")
+    except (RuleError, ValueError) as exc:
+        problems.append(f"after the change, the list of signers cannot be read: {exc}")
+    for path in changed:
+        match = _ARTIFACT.fullmatch(path)
+        if not match:
+            continue
+        kind = "requirement" if match.group(1) == "requirements" else "task"
+        try:
+            data = _yaml_at(repo, head, path)
+        except RuleError as exc:
+            problems.append(str(exc))
+            continue
+        form = form_problem(OWNER_SCHEMAS[kind], data)
+        if form:
+            problems.append(f"{path} does not fit the format of a {kind}: {form}")
+        elif data["id"] != match.group(2):
+            problems.append(f"{path} holds the identifier {data['id']}, which does not fit its name")
+    return problems
+
+
+def owner_result(problems: list[str], scan_outcome: str, *, repository_id: int, run_id: int, attempt: int,
+                 pull_request: int, base: str, head: str) -> dict[str, Any]:
+    """The result file `verify-trusted` writes for an owner branch (decision point 4).
+
+    `passed` only if the checks of points 2 and 3 found nothing and the secret
+    scanner found nothing. No acceptance test is run for an owner change.
+    """
+    if problems or scan_outcome == "failure":
+        result = "failed"
+    else:
+        result = "passed" if scan_outcome == "success" else "not executable"
+    return {"schema": OWNER_RESULT, "kind": "owner_change", "repository_id": repository_id,
+            "run": {"id": run_id, "attempt": attempt}, "pull_request": pull_request,
+            "base_commit": base, "head_commit": head, "definition_commit": base, "result": result,
+            "problems": list(problems) + (["the secret scanner found something in the commits"] if scan_outcome == "failure" else [])}
+
+
+def check_owner_merge(candidate_dir: Path | str, trusted_dir: Path | str, head: str, gh, *, pull_request: int,
+                      trusted_ref: str = "HEAD", now: int | None = None, wait_seconds: int = 0,
+                      sleep=time.sleep) -> Decision:
+    """Whether the head of an owner branch may be merged (ADR-0009, decision point 5).
+
+    `trusted_dir` holds the default branch at `trusted_ref`; `candidate_dir`
+    is a repository that holds the commits of the pull request, which are
+    read and never run. Passes only if the checks of points 2 and 3 hold,
+    made here again, and `verify-trusted` wrote an attested result of the
+    kind `owner_change` that passed for exactly this base and this head.
+
+    `gh` answers what `check_merge` asks and `result_file(run)`. With
+    `wait_seconds`, the check waits that long for a run of `verify-trusted`
+    that has not ended: both jobs start with the same event.
+    """
+    if not _COMMIT.fullmatch(head or ""):
+        return Decision(False, (f"{head!r} is not a commit identifier",))
+    resolved = _git(_absolute(trusted_dir), "rev-parse", "--verify", "--quiet", f"{trusted_ref}^{{commit}}")
+    if resolved.returncode != 0:
+        return Decision(False, (f"the default branch cannot be read at {trusted_ref}",))
+    base = _text(resolved.stdout)
+    problems = check_owner_change(candidate_dir, base, head, now)
+    if problems:
+        return Decision(False, tuple(problems))
+    try:
+        version = tuple(gh.gh_version())
+        if version < GH_MINIMUM:
+            return Decision(False, (f"gh {'.'.join(map(str, version))} is older than "
+                                    f"{'.'.join(map(str, GH_MINIMUM))}; attestations are not verified with it",))
+        repository = gh.repository()
+        attempts = attempts_of(gh, pull_request, head)
+        waited = 0
+        while attempts.state != "completed" and waited < wait_seconds:
+            sleep(10)
+            waited += 10
+            attempts = attempts_of(gh, pull_request, head)
+        if attempts.state == "none":
+            return Decision(False, (f"no run of verify-trusted is named for pull request {pull_request} and head {head}",))
+        if attempts.state == "in progress":
+            return Decision(False, ("a run of verify-trusted for this pull request and head is still in progress",))
+        if not attempts.passed:
+            failed = [f"run {r} attempt {a}: {c}" for r, a, c in attempts.attempts if c != "success"]
+            return Decision(False, ("an attempt of the verification failed; a later attempt that passed does not count "
+                                    f"({'; '.join(failed) or 'no completed attempt'})",))
+        content = gh.result_file(attempts.run_id)
+    except GitHubError as exc:
+        return Decision(False, (f"GitHub could not be asked: {exc}",))
+    if content is None:
+        return Decision(False, (f"the run {attempts.run_id} of verify-trusted left no result file",))
+    try:
+        result = json.loads(content.decode("utf-8"))
+        run = result["run"]
+        found = {"schema": result["schema"], "kind": result["kind"], "result": result["result"],
+                 "base_commit": result["base_commit"], "definition_commit": result["definition_commit"],
+                 "head_commit": result["head_commit"], "repository_id": result["repository_id"],
+                 "pull_request": result["pull_request"], "run": (run["id"], run["attempt"])}
+    except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+        return Decision(False, ("the result file of verify-trusted is not the result of an owner change",))
+    expected = {"schema": OWNER_RESULT, "kind": "owner_change", "result": "passed", "base_commit": base,
+                "definition_commit": base, "head_commit": head, "repository_id": repository["id"],
+                "pull_request": pull_request, "run": (attempts.run_id, attempts.attempt)}
+    reasons = [f"the result file names {name} = {found[name]}, expected {value}"
+               for name, value in expected.items() if found[name] != value]
+    identity = signer_identity(repository["full_name"], repository["default_branch"])
+    run_uri = f"https://github.com/{repository['full_name']}/actions/runs/{attempts.run_id}/attempts/{attempts.attempt}"
+    with tempfile.TemporaryDirectory(prefix="factory-gate-") as tmp:
+        file = Path(tmp) / "result.json"
+        file.write_bytes(content)
+        try:
+            attestations = gh.attestation_verify(file, repository["full_name"], identity)
+        except GitHubError as exc:
+            return Decision(False, tuple(reasons + [f"the attestation of the result file did not verify: {exc}"]))
+    mismatches = [certificate_problem(a, identity, repository["id"], run_uri) for a in attestations]
+    if not attestations or all(mismatches):
+        reasons.append("no attestation of the result file is from the verification run it names"
+                       + (f": {mismatches[0]}" if mismatches else ""))
+    return Decision(not reasons, tuple(reasons))
+
+
 # -------------------------------------------------------- the gate as a job
 
 class GhCommand:
@@ -623,14 +1021,14 @@ class GhCommand:
             raise ValueError(f"{repo!r} is not a repository of the form owner/name")
         self.repo, self.repository_id, self.default_branch, self.executable = repo, repository_id, default_branch, executable
 
-    def _run(self, *args: str) -> str:
+    def _run(self, *args: str, binary: bool = False) -> Any:
         try:
             result = subprocess.run([self.executable, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitHubError(f"gh {args[0]} could not be run: {type(exc).__name__}") from None
         if result.returncode != 0:
             raise GitHubError(f"gh {' '.join(args[:2])} failed: {_text(result.stderr)}")
-        return result.stdout.decode("utf-8", errors="replace")
+        return result.stdout if binary else result.stdout.decode("utf-8", errors="replace")
 
     def repository(self) -> dict[str, Any]:
         return {"id": self.repository_id, "full_name": self.repo, "default_branch": self.default_branch}
@@ -651,6 +1049,24 @@ class GhCommand:
         return json.loads(self._run("api", "-H", "Accept: application/vnd.github+json",
                                     f"repos/{self.repo}/actions/runs/{int(run_id)}/attempts/{int(attempt)}"))
 
+    def result_file(self, run_id: int) -> bytes | None:
+        """`result.json` of the artifact `result` of a run of `verify-trusted`, or None if the run left none."""
+        # With -f or -F and no method, `gh api` sends POST, and GitHub answers 404 (finding of OC-01, 29 Nov 2026).
+        listed = json.loads(self._run("api", "--method", "GET", "-H", "Accept: application/vnd.github+json",
+                                      f"repos/{self.repo}/actions/runs/{int(run_id)}/artifacts", "-F", "per_page=100"))
+        named = [a for a in listed.get("artifacts", []) if a.get("name") == "result" and not a.get("expired")]
+        if not named:
+            return None
+        archive = self._run("api", f"repos/{self.repo}/actions/artifacts/{int(named[-1]['id'])}/zip", binary=True)
+        try:
+            with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+                info = zipped.getinfo("result.json")
+                if info.file_size > 1024 * 1024:
+                    raise GitHubError("the result file of the run is larger than a result can be")
+                return zipped.read(info)
+        except (zipfile.BadZipFile, KeyError):
+            return None
+
     def attestation_verify(self, file: Path, repo: str, cert_identity: str, *, bundle: Path | None = None,
                            trusted_root: Path | None = None) -> list[dict[str, Any]]:
         args = ["attestation", "verify", str(file), "--repo", repo, "--cert-identity", cert_identity,
@@ -665,14 +1081,51 @@ class GhCommand:
         return verified
 
 
+def _owner_verify(args, env) -> int:
+    """`verify-trusted` for an owner branch: write the result file. Exit code 0 if it could be written."""
+    trusted, candidate = _absolute(args.trusted), _absolute(args.candidate)
+    try:
+        head, base = env["HEAD_SHA"], env["DEFINITION_SHA"]
+        numbers = {name: int(env[key]) for name, key in (("repository_id", "REPOSITORY_ID"), ("run_id", "RUN_ID"),
+                                                          ("attempt", "RUN_ATTEMPT"), ("pull_request", "PULL_REQUEST"))}
+    except (KeyError, ValueError) as exc:
+        print(f"verify-trusted: the job does not say what to check ({type(exc).__name__}: {exc})")
+        return 1
+    if not OWNER_BRANCH.fullmatch(env.get("HEAD_REF", "")):
+        print("verify-trusted: the head branch is not an owner branch")
+        return 1
+    at = _git(trusted, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if at.returncode != 0 or _text(at.stdout) != base:
+        problems = [f"the trusted checkout is not at the commit {base} of this run"]
+    else:
+        problems = check_owner_change(candidate, base, head)
+    result = owner_result(problems, env.get("SCAN_OUTCOME", ""), base=base, head=head, **numbers)
+    Path(args.owner_verify).write_bytes((json.dumps(result, indent=2) + "\n").encode("utf-8"))
+    if env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+            handle.write(f"result={result['result']}\n")
+    print(f"verify-trusted: owner change from {base} to {head}: {result['result']}")
+    for problem in result["problems"]:
+        print(f"  - {problem}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """The job `approval-gate`: exit code 0 only if the head of the pull request may be merged."""
+    """The job `approval-gate`: exit code 0 only if the head of the pull request may be merged.
+
+    With `--owner-verify FILE` it is the step of `verify-trusted` that judges
+    an owner branch and writes its result file (ADR-0009).
+    """
     env = os.environ
     parser = argparse.ArgumentParser(description="The rule for a merge of the AI Software Factory, as the job approval-gate.")
     parser.add_argument("--records", default="records", help="checkout of the records branch, with its whole history")
     parser.add_argument("--trusted", default="trusted", help="checkout of the default branch")
+    parser.add_argument("--candidate", default="candidate", help="for an owner branch: checkout of the head, read and never run")
+    parser.add_argument("--owner-verify", metavar="FILE", help="write the result of verify-trusted for an owner branch")
     parser.add_argument("--gh", default="gh", help="the command line of GitHub, in the pinned version")
     args = parser.parse_args(argv)
+    if args.owner_verify:
+        return _owner_verify(args, env)
     records, trusted = _absolute(args.records), _absolute(args.trusted)
     # A path to gh is made absolute; a bare name stays a name, to be found on the PATH.
     executable = str(_absolute(args.gh)) if os.path.dirname(args.gh) else args.gh
@@ -682,11 +1135,19 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, ValueError) as exc:
         print(f"approval-gate: the job does not say what to check ({type(exc).__name__}: {exc})")
         return 1
-    decision = check_merge(records, trusted, head, trusted / ".factory" / "allowed_signers", gh, pull_request=number)
-    if decision.passed:
-        print(f"approval-gate: passed for pull request {number}, head {head}: "
-              f"approval {decision.approval}, evidence {decision.evidence}")
-        return 0
+    if OWNER_BRANCH.fullmatch(env.get("HEAD_REF", "")):
+        # The name grants nothing: it only chooses the rule. The rule asks for the owner's signatures.
+        decision = check_owner_merge(args.candidate, trusted, head, gh, pull_request=number, wait_seconds=OWNER_WAIT)
+        if decision.passed:
+            print(f"approval-gate: passed for pull request {number}, head {head}: an owner change, "
+                  "every commit signed by the owner, verified by verify-trusted")
+            return 0
+    else:
+        decision = check_merge(records, trusted, head, trusted / ".factory" / "allowed_signers", gh, pull_request=number)
+        if decision.passed:
+            print(f"approval-gate: passed for pull request {number}, head {head}: "
+                  f"approval {decision.approval}, evidence {decision.evidence}")
+            return 0
     print(f"approval-gate: refused for pull request {number}, head {head}")
     for reason in decision.reasons:
         print(f"  - {reason}")

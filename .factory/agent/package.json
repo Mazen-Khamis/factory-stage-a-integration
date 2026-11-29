@@ -1,0 +1,9 @@
+{
+  "name": "factory-agent-tools",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The coding agent of the agent job, in the pinned version (adapter contract, 4.2).",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.330"
+  }
+}
