@@ -1,0 +1,45 @@
+schema: factory/run/1
+id: RUN-20261129T213349Z-dcaa27
+created: '2026-11-29T21:34:36Z'
+by: factory
+work_order: WO-20261129T213349Z-4d69fa
+started: '2026-11-29T21:34:03Z'
+ended: '2026-11-29T21:34:03Z'
+outcome: completed
+reason:
+  code: none
+  text: ''
+provenance:
+  adapter:
+    name: test
+    version: '1'
+  agent:
+    name: none
+    version: '1'
+  provider: none
+  credential: not reported
+  credential_expires_at: not reported
+  model_requested: not-used-by-the-test-adapter
+  model_reported: not reported
+  parameters:
+    max_turns: 5
+    scenario: success
+  usage:
+    billing: none
+    source: prepared by the test adapter
+    models: not reported
+    tokens:
+      input: 0
+      output: 0
+    estimated_cost_usd: 0
+    billed_cost_usd: null
+    turns: 0
+  report: ok
+  terminal_reason: not reported
+  session: scripted-RUN-20261129T213349Z-dcaa27
+  platform_run: not reported
+package:
+  sha256: 04775516995b8dc799dce4edb9f3e5b0d3bd79ab2224fb683b5c59975767b99a
+  files:
+  - src/hello/changed_by_RUN-20261129T213349Z-dcaa27.txt
+implementation_commit: 1ebcaeb6b92285c3293bd849f99d82ab4ed0411e
