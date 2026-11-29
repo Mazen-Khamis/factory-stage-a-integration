@@ -1,0 +1,24 @@
+schema: factory/evidence/1
+id: EV-20261129T224248Z-14bab8
+created: '2026-11-29T22:42:48Z'
+by: factory
+task: TASK-0001
+work_order: WO-20261129T223955Z-23d417
+agent_run: RUN-20261129T223955Z-90caa6
+implementation_commit: 7165f3e07942b0936e0d3d25e7014809a3f6304a
+base_commit: c1915e53deb2f686609dd2d889df9c0cd6035950
+test_state: sha256:e2c965b3397adbdddcd030fb9dc39d09e7be480a7745de597e16fe1861ba47d5
+verification:
+  run:
+    id: '46319202407'
+    url: https://github.com/Mazen-Khamis/factory-stage-a-integration/actions/runs/46319202407
+  definition: .github/workflows/verify-trusted.yml@c1915e53deb2f686609dd2d889df9c0cd6035950
+  environment:
+    runner: ubuntu-24.04
+    python: 3.12.16
+  seeds: none
+result: passed
+attestation:
+  verified: true
+  signer_workflow: https://github.com/Mazen-Khamis/factory-stage-a-integration/.github/workflows/verify-trusted.yml@refs/heads/main
+  repository_id: '1472319440'
