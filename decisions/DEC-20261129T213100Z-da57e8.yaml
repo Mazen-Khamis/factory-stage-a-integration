@@ -1,0 +1,8 @@
+schema: factory/decision/1
+id: DEC-20261129T213100Z-da57e8
+created: '2026-11-29T21:31:00Z'
+by: owner@role-human
+blocker: BLK-20261127T102436Z-69e649
+decision: abandon
+reason: old run of work package 10; main has moved since; superseded by the walking
+  skeleton passes
